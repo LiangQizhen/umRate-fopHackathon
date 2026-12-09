@@ -5,7 +5,12 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
@@ -22,6 +27,10 @@ import javax.net.ssl.SSLSocketFactory;
  * For a Gmail sender: turn on 2-Step Verification, then create an App password and use that.
  * Optional third line in smtp.txt (or UMRATE_SMTP_HOST): the SMTP host, smtp.gmail.com by default.
  *
+ * Cloud option: many hosts block SMTP ports, so if BREVO_API_KEY and UMRATE_MAIL_FROM are set,
+ * the email is sent through Brevo's HTTPS API instead (port 443, never blocked).
+ * UMRATE_MAIL_FROM must be a sender address verified in the Brevo account.
+ *
  * With no sender account the code is printed in the server console instead (demo mode).
  */
 public class Mailer {
@@ -32,8 +41,15 @@ public class Mailer {
     private final String user;
     private final String password;
     private final String host;
+    private final String brevoKey;
+    private final String mailFrom;
 
     public Mailer() {
+        String bk = System.getenv("BREVO_API_KEY");
+        String mf = System.getenv("UMRATE_MAIL_FROM");
+        brevoKey = isBlank(bk) ? null : bk.trim();
+        mailFrom = isBlank(mf) ? null : mf.trim();
+
         String u = System.getenv("UMRATE_SMTP_USER");
         String p = System.getenv("UMRATE_SMTP_PASS");
         String h = System.getenv("UMRATE_SMTP_HOST");
@@ -54,7 +70,11 @@ public class Mailer {
     }
 
     public boolean isConfigured() {
-        return user != null && password != null;
+        return usesBrevo() || (user != null && password != null);
+    }
+
+    private boolean usesBrevo() {
+        return brevoKey != null && mailFrom != null;
     }
 
     /**
@@ -73,7 +93,11 @@ public class Mailer {
             return false;
         }
         try {
-            send(to, subject, body);
+            if (usesBrevo()) {
+                sendWithBrevo(to, subject, body);
+            } else {
+                send(to, subject, body);
+            }
             System.out.println("[sign-up code] emailed to " + to);
             return true;
         } catch (IOException e) {
@@ -114,6 +138,53 @@ public class Mailer {
         } finally {
             socket.close();
         }
+    }
+
+    /** Sends one plain-text email through Brevo's transactional email API (HTTPS). */
+    private void sendWithBrevo(String to, String subject, String body) throws IOException {
+        String json = "{"
+                + "\"sender\":{\"name\":\"UM-Rate\",\"email\":\"" + jsonEscape(mailFrom) + "\"},"
+                + "\"to\":[{\"email\":\"" + jsonEscape(to) + "\"}],"
+                + "\"subject\":\"" + jsonEscape(subject) + "\","
+                + "\"textContent\":\"" + jsonEscape(body) + "\""
+                + "}";
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("https://api.brevo.com/v3/smtp/email"))
+                .timeout(Duration.ofMillis(TIMEOUT_MS))
+                .header("api-key", brevoKey)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
+                .build();
+        try {
+            HttpResponse<String> response = HttpClient.newHttpClient()
+                    .send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() / 100 != 2) {
+                throw new IOException("Brevo said " + response.statusCode() + ": " + response.body());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted while sending");
+        }
+    }
+
+    private static String jsonEscape(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\') {
+                sb.append('\\').append(c);
+            } else if (c == '\n') {
+                sb.append("\\n");
+            } else if (c == '\r') {
+                sb.append("\\r");
+            } else if (c < 0x20) {
+                sb.append(String.format("\\u%04x", (int) c));
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static void command(Writer out, BufferedReader in, String line, String wanted) throws IOException {
