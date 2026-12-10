@@ -1,0 +1,3 @@
+# Copy this file to config.txt in the project root and paste your own key.
+# config.txt is listed in .gitignore and must never be committed.
+ILMU_API_KEY=sk-PASTE-YOUR-KEY-HERE

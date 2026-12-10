@@ -1,40 +1,29 @@
 package umrate.ai;
 
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 
+import umrate.exception.AIServiceException;
 import umrate.exception.InappropriateCommentException;
 import umrate.model.RateableItem;
 import umrate.model.Review;
 
 /**
- * The two AI features (spec section 10), using java.net.http.HttpClient and the ILMU API
- * (YTL AI Labs, standard Chat Completions format).
- * The demo must never freeze: if the API fails or there is no key, the offline fallbacks are used.
+ * The two AI features (spec section 10), built on the AIHelper contract
+ * (java.net.HttpURLConnection, timeouts, String-based JSON, AIServiceException).
+ * The demo must never freeze: if the AI is unavailable, the offline fallbacks are used.
  * The API key comes from the constructor, the ILMU_API_KEY environment variable,
- * or apikey.txt OUTSIDE data/. It is never committed.
+ * the root-level config.txt (key=ILMU_API_KEY, never committed, see config.example.txt),
+ * or apikey.txt OUTSIDE data/. It is never printed or logged.
+ * Every AI reply shown to a user is appended to ai_log.txt.
  * Plain arrays and Strings only (no java.util collections).
  * Owner: Member C.
  */
 public class AIService {
 
-    private static final String URL = "https://api.ilmu.ai/v1/chat/completions";
-
-    /** Override with the ILMU_MODEL environment variable. Model IDs are not aliased, so pin one. */
-    private static final String DEFAULT_MODEL = "ilmu-mini-v3.3";
-
-    /**
-     * ILMU models reason by default and reasoning tokens count inside max_tokens,
-     * so keep effort low and leave room for the visible answer.
-     */
-    private static final String REASONING_EFFORT = "low";
-    private static final int MAX_TOKENS = 1024;
+    /** The one outbound helper every AI request goes through. */
+    private final AIHelper helper;
 
     /** Only the latest 30 comments are sent for a summary. */
     private static final int MAX_COMMENTS = 30;
@@ -49,31 +38,17 @@ public class AIService {
             "corrupt", "liar", "penipu", "scam", "rasuah"
     };
 
-    private final String apiKey;   // null or empty = offline mode
-    private final String model;
-    private final HttpClient client;
-
     public AIService(String apiKey) {
-        if (apiKey != null && !apiKey.trim().isEmpty()) {
-            this.apiKey = apiKey.trim();
-        } else {
-            this.apiKey = loadApiKey();
+        if (apiKey == null || apiKey.trim().isEmpty()) {
+            apiKey = loadApiKey();
         }
 
         String configuredModel = System.getenv("ILMU_MODEL");
-        if (configuredModel == null || configuredModel.trim().isEmpty()) {
-            this.model = DEFAULT_MODEL;
-        } else {
-            this.model = configuredModel.trim();
-        }
-
-        this.client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.helper = new AIHelper(apiKey, configuredModel);
     }
 
     public boolean isOnline() {
-        return apiKey != null && !apiKey.isEmpty();
+        return helper.hasKey();
     }
 
     // ------------------------------------------------------------------
@@ -86,6 +61,7 @@ public class AIService {
      *   FLAG  -> return "FLAG: reason" (ReviewManager saves it as FLAGGED)
      *   OK    -> return "OK"
      * Parties ("PARTY") use a stricter prompt: criticising performance is fine, attacking people is not.
+     * Any AIHelper failure falls back to the offline word list.
      */
     public String moderate(String comment, String category) throws InappropriateCommentException {
         if (!isOnline()) {
@@ -115,8 +91,11 @@ public class AIService {
                 .append("or BLOCK: <short reason>\n\n");
         prompt.append("Comment: \"").append(oneLine(comment)).append("\"");
 
-        String answer = callApi(prompt.toString());
-        if (answer == null) {
+        String answer;
+        try {
+            answer = helper.ask(prompt.toString());
+        } catch (AIServiceException e) {
+            System.out.println("[AIService] moderation fallback: " + e.getMessage());
             return offlineModerate(comment);
         }
 
@@ -124,10 +103,15 @@ public class AIService {
         String upper = first.toUpperCase();
 
         if (upper.startsWith("BLOCK")) {
-            throw new InappropriateCommentException(reasonOf(first));
+            String reason = reasonOf(first);
+            // The moderation result is shown to the student.
+            AIHelper.logShownReply("MODERATION", "BLOCK " + oneLine(comment), reason);
+            throw new InappropriateCommentException(reason);
         }
         if (upper.startsWith("FLAG")) {
-            return "FLAG: " + reasonOf(first);
+            String reason = reasonOf(first);
+            AIHelper.logShownReply("MODERATION", "FLAG " + oneLine(comment), reason);
+            return "FLAG: " + reason;
         }
         return "OK";
     }
@@ -212,8 +196,11 @@ public class AIService {
         prompt.append("VERDICT: one sentence, max 15 words\n");
         prompt.append("Only use what the reviews say. Do not invent facts. Do not name any person.");
 
-        String answer = callApi(prompt.toString());
-        if (answer == null) {
+        String answer;
+        try {
+            answer = helper.ask(prompt.toString());
+        } catch (AIServiceException e) {
+            System.out.println("[AIService] summary fallback: " + e.getMessage());
             return null;
         }
 
@@ -236,6 +223,10 @@ public class AIService {
         if (pros.isEmpty() && cons.isEmpty() && verdict.isEmpty()) {
             return null;
         }
+
+        // The summary is shown on the item's page: log it (the item id identifies the feature).
+        AIHelper.logShownReply("SUMMARY", item.getId() + " " + item.getName(),
+                "PROS: " + pros + " | CONS: " + cons + " | VERDICT: " + verdict);
         return new String[] { pros, cons, verdict };
     }
 
@@ -257,130 +248,6 @@ public class AIService {
         return new String[] { "Criterion 1", "Criterion 2", "Criterion 3", "Criterion 4" };
     }
 
-    // ------------------------------------------------------------------
-    // ILMU API call (standard Chat Completions format)
-    // ------------------------------------------------------------------
-
-    /** Sends one prompt to ILMU and returns its text answer, or null on any failure. */
-    private String callApi(String prompt) {
-        String body = "{\"model\":\"" + escapeJson(model) + "\","
-                + "\"messages\":[{\"role\":\"user\",\"content\":\"" + escapeJson(prompt) + "\"}],"
-                + "\"temperature\":0.2,"
-                + "\"reasoning_effort\":\"" + REASONING_EFFORT + "\","
-                + "\"max_tokens\":" + MAX_TOKENS + "}";
-        try {
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(URL))
-                    .timeout(Duration.ofSeconds(20))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .POST(HttpRequest.BodyPublishers.ofString(body))
-                    .build();
-
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-                // A 429 can mean "slow down" (retryable) or "monthly quota used up" (not retryable).
-                String code = response.headers().firstValue("x-ilmu-error-code").orElse("");
-                System.out.println("[AIService] ILMU status " + response.statusCode()
-                        + (code.isEmpty() ? "" : " (" + code + ")") + ", using offline fallback");
-                return null;
-            }
-            return extractContent(response.body());
-
-        } catch (IOException e) {
-            System.out.println("[AIService] Network error: " + e.getMessage());
-            return null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        } catch (RuntimeException e) {
-            // Bad URI, malformed reply, etc. The demo must never crash because of the AI.
-            System.out.println("[AIService] Unexpected error: " + e.getMessage());
-            return null;
-        }
-    }
-
-    /**
-     * Reads choices[0].message.content out of the Chat Completions JSON reply.
-     * Looks for the "content" key after "message", so a separate "reasoning_content"
-     * field is never mistaken for the answer. Returns null if content is missing or empty
-     * (for example when reasoning used up max_tokens).
-     */
-    private String extractContent(String json) {
-        int messagePos = json.indexOf("\"message\"");
-        if (messagePos == -1) {
-            return null;
-        }
-        int keyPos = json.indexOf("\"content\"", messagePos);
-        if (keyPos == -1) {
-            return null;
-        }
-        int colon = json.indexOf(':', keyPos);
-        if (colon == -1) {
-            return null;
-        }
-
-        int start = colon + 1;
-        while (start < json.length() && Character.isWhitespace(json.charAt(start))) {
-            start++;
-        }
-        if (start >= json.length() || json.charAt(start) != '"') {
-            return null;   // "content":null
-        }
-        start++;
-
-        StringBuilder sb = new StringBuilder();
-        for (int i = start; i < json.length(); i++) {
-            char c = json.charAt(i);
-            if (c == '\\' && i + 1 < json.length()) {
-                char next = json.charAt(i + 1);
-                if (next == 'n') {
-                    sb.append('\n');
-                } else if (next == 't') {
-                    sb.append('\t');
-                } else if (next == 'r') {
-                    sb.append('\r');
-                } else if (next == 'u' && i + 5 < json.length()) {
-                    sb.append((char) Integer.parseInt(json.substring(i + 2, i + 6), 16));
-                    i += 4;
-                } else {
-                    sb.append(next);
-                }
-                i++;
-            } else if (c == '"') {
-                break;
-            } else {
-                sb.append(c);
-            }
-        }
-        String text = sb.toString().trim();
-        return text.isEmpty() ? null : text;
-    }
-
-    /** Makes plain text safe to put inside a JSON string. */
-    private String escapeJson(String s) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c == '"') {
-                sb.append("\\\"");
-            } else if (c == '\\') {
-                sb.append("\\\\");
-            } else if (c == '\n') {
-                sb.append("\\n");
-            } else if (c == '\r') {
-                sb.append("\\r");
-            } else if (c == '\t') {
-                sb.append("\\t");
-            } else if (c < 0x20) {
-                sb.append(' ');
-            } else {
-                sb.append(c);
-            }
-        }
-        return sb.toString();
-    }
-
     private String reasonOf(String line) {
         int colon = line.indexOf(':');
         if (colon == -1 || colon == line.length() - 1) {
@@ -396,12 +263,24 @@ public class AIService {
         return s.replace("\r", " ").replace("\n", " ").trim();
     }
 
-    /** Fallback when no key is passed in: ILMU_API_KEY, then ./apikey.txt, then ~/Documents/apikey.txt. */
+    /**
+     * Fallback when no key is passed in: ILMU_API_KEY, then the root config.txt
+     * (key=ILMU_API_KEY, never committed), then ./apikey.txt, then ~/Documents/apikey.txt.
+     * The key value is never printed.
+     */
     private static String loadApiKey() {
         String env = System.getenv("ILMU_API_KEY");
         if (env != null && !env.trim().isEmpty()) {
             return env.trim();
         }
+
+        // Root-level config.txt holds application secrets such as the AI key.
+        // data/config.txt is a different file (semester settings) and is not touched here.
+        String fromConfig = readKeyFromConfig(Path.of("config.txt"));
+        if (fromConfig != null) {
+            return fromConfig;
+        }
+
         Path[] places = {
                 Path.of("apikey.txt"),
                 Path.of(System.getProperty("user.home"), "Documents", "apikey.txt")
@@ -417,6 +296,26 @@ public class AIService {
             } catch (IOException e) {
                 // try the next location
             }
+        }
+        return null;
+    }
+
+    /** Reads ILMU_API_KEY from a key=value config.txt without printing anything. */
+    private static String readKeyFromConfig(Path path) {
+        try {
+            if (!Files.exists(path)) {
+                return null;
+            }
+            String[] lines = Files.readString(path).split("\n");
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i].trim();
+                if (line.startsWith("ILMU_API_KEY=")) {
+                    String value = line.substring("ILMU_API_KEY=".length()).trim();
+                    return value.isEmpty() ? null : value;
+                }
+            }
+        } catch (IOException e) {
+            // no key from this file
         }
         return null;
     }

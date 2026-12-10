@@ -4,3 +4,5 @@ apikey.txt
 *.zip
 
 smtp.txt
+/config.txt
+/ai_log.txt

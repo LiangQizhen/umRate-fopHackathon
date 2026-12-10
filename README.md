@@ -30,6 +30,18 @@ java -cp out umrate.Main
 
 Then open http://localhost:8080.
 
+## Text-menu mode (console)
+
+Besides the web GUI, UM-Rate also runs as a Java text menu using `Scanner` (hackathon requirement). It uses the **same** managers, exceptions and `data/` text files as the web server — no business rules are duplicated. Run it from the project folder:
+
+```
+java -cp out umrate.ConsoleMain
+```
+
+The menu adapts to your role: guests can browse, search, view items and login/register; students can rate, edit and delete their reviews, vote Helpful, report reviews and suggest listings; admins can add, rename and delete listings, work the moderation desk and handle suggestions. Enter `0` to go back or exit, and invalid input is re-asked instead of crashing.
+
+**Important:** the console and the web server must not run at the same time against the same `data/` files. Both load the files at start-up and rewrite them after every change, so a simultaneous run would let the last save overwrite the other's data. Run one at a time, unless file access is later made safe for concurrent writes.
+
 ## Demo accounts
 
 | Role | Matric no. | Password |
@@ -43,16 +55,36 @@ These are in `data/users.txt`. Accounts created on the sign-up page are written 
 
 The AI features use the [ILMU API](https://docs.ilmu.ai) from YTL AI Labs (standard Chat Completions format, hosted in Malaysia). The default model is `ilmu-mini-v3.3`.
 
+All outbound AI requests go through one helper class, `umrate.ai.AIHelper`, with the required contract:
+
+```
+String ask(String prompt)
+```
+
+It uses `java.net.HttpURLConnection` with a 10-second connect timeout and a 20-second read timeout, and builds and parses the JSON with plain `String` methods (`indexOf` / `substring`) — no external JSON library. When the key is missing, the request fails, the response is unsuccessful, or the reply cannot be parsed, `ask` throws the custom `AIServiceException`.
+
 1. Create an API key in the ILMU console (it starts with `sk-`).
-2. Give the key to the server in one of two ways:
+2. Give the key to the program in one of three ways:
+    - **`config.txt` (recommended, hackathon requirement):** copy `config.example.txt` to a root-level `config.txt` (next to `README.md`, *not* inside `data/`) and paste your key after `ILMU_API_KEY=`.
     - environment variable: `set ILMU_API_KEY=sk-...` (Windows cmd) or `$env:ILMU_API_KEY="sk-..."` (PowerShell)
     - a file named `apikey.txt` in the project folder containing only the key
-3. Start the server. The start-up line says `AI online` when a key was found.
+3. Start the server or the console. The start-up line says `AI online` when a key was found.
 4. Optional: set `ILMU_MODEL` to use another model, for example `ilmu-v3.1`.
 
-**No key, or the AI is down?** The demo does not freeze. Moderation falls back to a word list (insults are blocked, serious claims such as "scam" are flagged) and the summary shows "AI summary unavailable".
+Note: `data/config.txt` is a different file (application settings such as `currentSemester`) and stays tracked in Git. The root-level `config.txt` only holds the AI key and is never committed (`/config.txt` is in `.gitignore`; the safe placeholder lives in the tracked `config.example.txt`).
 
-Never commit the key. `apikey.txt` and `out/` are in `.gitignore`.
+**No key, or the AI is down?** The demo does not freeze. `AIHelper.ask` throws `AIServiceException`; both AI features catch it — comment moderation falls back to a word list (insults are blocked, serious claims such as "scam" are flagged) and the review summary shows "AI summary unavailable" — and the rest of the program keeps running. The key is never printed or logged.
+
+### AI log (`ai_log.txt`)
+
+Every AI reply **shown to a user** is appended to `ai_log.txt` in the project root (one line per reply, `|`-separated):
+
+```
+2026-12-10 14:03:21 | SUMMARY | F003 KK12 Cafe | PROS: ... | CONS: ... | VERDICT: ...
+2026-12-10 14:05:47 | MODERATION | FLAG <comment text> | Serious claim
+```
+
+The first field is a timestamp, then the feature (`SUMMARY` or `MODERATION`), a short context label (the item and its name, or the moderated comment), then the reply. The log records only what was displayed — never the API key or the raw prompt. Failures to write the log are ignored so the application keeps running. `ai_log.txt` is in `.gitignore`.
 
 ## Sign-up email code (OTP)
 
@@ -99,7 +131,15 @@ To send real emails, give the server a sender account (a Gmail account works):
 | `votes.txt` | Helpful votes (review id, matric no.) |
 | `reports.txt` | Reports (review id, matric no., reason) |
 | `suggestions.txt` | Suggested listings and their supporters |
-| `config.txt` | `currentSemester=...` |
+| `config.txt` | `currentSemester=...` (in `data/`; the root-level `config.txt` is the untracked AI-key file) |
+
+## SDG connection: SDG 4 — Quality Education
+
+UM-Rate supports **UN Sustainable Development Goal 4 (Quality Education)**, in particular target 4.1 (ensure all learners receive relevant and effective learning outcomes) and target 4.a (build and improve education facilities that are child-friendly and effective learning environments):
+
+- **Course ratings** help students choose subjects that match their needs. The four criteria (difficulty, workload, usefulness, teaching materials), the score-by-semester trend and the AI pros/cons/verdict summary make the real learning experience of a course visible in one place, so students can make informed study choices instead of relying on hearsay.
+- **Learning-location information** for cafes, study spots and libraries (location, price, opening hours, tags such as `aircon`, `sockets`, `late`) plus student scores for quietness, seats, sockets and WiFi help students find effective study environments on campus.
+- **The suggestion system** lets students flag missing or under-listed learning resources and vote for them, so popular demand for better learning facilities becomes visible to administrators.
 
 ## Matric numbers
 
